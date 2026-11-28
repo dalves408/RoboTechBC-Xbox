@@ -11,8 +11,15 @@ if(WIN32)
     set(_rbx_klog_output "${CMAKE_CURRENT_BINARY_DIR}/rbx_kernel_thunks.c")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_rbx_klog_input}")
     file(READ "${_rbx_klog_input}" _rbx_klog)
+    string(REPLACE "\r" "" _rbx_klog "${_rbx_klog}")    # a CRLF checkout matches the LF strings below
 
+    # Upstream opens the file unconditionally; some toolkit trees carry a local RECOMP_NO_KERNEL_LOG switch. Either
+    # form is replaced.
     set(_before [=[    g_log_file = fopen("xbox_kernel.log", "w");]=])
+    string(FIND "${_rbx_klog}" "${_before}" _at)
+    if(_at EQUAL -1)
+        set(_before [=[    g_log_file = getenv("RECOMP_NO_KERNEL_LOG") ? NULL : fopen("xbox_kernel.log", "w");]=])
+    endif()
     set(_after [=[    {   /* Robotech: into stderr, the run log, unless RECOMP_KERNEL_LOG_FILE=1 (patches/rbx_kernel_log.cmake) */
         const char *rbx_sep = getenv("RECOMP_KERNEL_LOG_FILE");
         g_log_file = (rbx_sep && rbx_sep[0] == '1') ? fopen("xbox_kernel.log", "w") : NULL;
