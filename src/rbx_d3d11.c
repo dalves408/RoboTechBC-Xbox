@@ -3877,6 +3877,43 @@ static void ip_trace(int published)
     }
     s_tr_gvs = s_tr_cpu = s_tr_blend = s_tr_tick = s_tr_ffp = 0; s_tr_gvs_va = s_tr_cpu_va = 0;
 }
+/* RECOMP_RBX_HITCH_LOG=<ms>: one "[HITCH]" line for every flip-to-flip gap longer than <ms>, with what the
+ * renderer did since the previous flip (draws, texture decodes and hashing, shaders compiled, readbacks, time in
+ * the pushbuffer scan and the executor, the guest's fence waits, the FPS pacing wait), so a hitch can be put down
+ * to the renderer, the GPU, the pacing or the guest itself. The counters are the 2-second stats windows' own; a
+ * counter that went down was reset by the window, and its new value is the delta. */
+static void hitch_log(unsigned long long now, unsigned long long gap, unsigned long long qf)
+{
+    static int ms = -1;
+    static unsigned long long t0;
+    static unsigned p_draws, p_dec, p_dec_us, p_crt_us, p_hash, p_sh_n, p_sh_us, p_rb_n, p_rb_us, p_ud, p_uc, p_uf, p_pace;
+    static unsigned long long p_scan, p_batch;
+    static LONG p_fw;
+    unsigned c_draws = st_draws, c_dec = st_decodes, c_dec_us = st_dec_us, c_crt_us = st_crt_us, c_hash = st_hash_ns_us;
+    unsigned c_sh_n = st_sh_n, c_sh_us = st_sh_us, c_rb_n = st_rb_n, c_rb_us = st_rb_us;
+    unsigned c_ud = st_us_draw, c_uc = st_us_clear, c_uf = st_us_flip, c_pace = st_pace_us;
+    unsigned long long c_scan = g_pb_scan_ticks, c_batch = g_pb_t_batch;
+    LONG c_fw = g_rbx_fence_wait_us;
+#define HD(c, p) ((c) >= (p) ? (c) - (p) : (c))
+    if (ms < 0) { const char *e = getenv("RECOMP_RBX_HITCH_LOG"); ms = e ? atoi(e) : 0; if (ms < 0) ms = 0; }
+    if (!ms) return;
+    if (!t0) t0 = now;
+    if (gap && gap * 1000ULL > qf * (unsigned long long)ms)
+        fprintf(stderr, "[HITCH] t=%.3f gap_ms=%.1f frame=%u draws=%u texdec=%u dec_us=%u crt_us=%u hash_us=%u "
+                        "shaders=%u sh_us=%u rb=%u rb_us=%u draw_us=%u clear_us=%u flip_us=%u scan_ms=%.1f batch_ms=%.1f "
+                        "fence_wait_ms=%.1f pace_ms=%.1f\n",
+                (double)(now - t0) / (double)qf, (double)gap * 1000.0 / (double)qf, s_frame,
+                HD(c_draws, p_draws), HD(c_dec, p_dec), HD(c_dec_us, p_dec_us), HD(c_crt_us, p_crt_us), HD(c_hash, p_hash),
+                HD(c_sh_n, p_sh_n), HD(c_sh_us, p_sh_us), HD(c_rb_n, p_rb_n), HD(c_rb_us, p_rb_us),
+                HD(c_ud, p_ud), HD(c_uc, p_uc), HD(c_uf, p_uf),
+                (double)HD(c_scan, p_scan) * 1000.0 / (double)qf, (double)HD(c_batch, p_batch) * 1000.0 / (double)qf,
+                (double)(c_fw - p_fw) / 1000.0, (double)HD(c_pace, p_pace) / 1000.0);
+#undef HD
+    p_draws = c_draws; p_dec = c_dec; p_dec_us = c_dec_us; p_crt_us = c_crt_us; p_hash = c_hash; p_sh_n = c_sh_n;
+    p_sh_us = c_sh_us; p_rb_n = c_rb_n; p_rb_us = c_rb_us; p_ud = c_ud; p_uc = c_uc; p_uf = c_uf; p_pace = c_pace;
+    p_scan = c_scan; p_batch = c_batch; p_fw = c_fw;
+}
+
 static void gb_flip_impl(void)
 {
     int i;
@@ -3900,6 +3937,7 @@ static void gb_flip_impl(void)
             if (d * 1000ULL > qf * 50ULL) st_hitch50++;
             if (d * 1000ULL > qf * 100ULL) st_hitch100++;
         }
+        hitch_log((unsigned long long)q.QuadPart, s_ft_last ? (unsigned long long)q.QuadPart - s_ft_last : 0, qf);
         s_ft_last = (unsigned long long)q.QuadPart;
         if (sr_on()) sr_flip((unsigned long long)q.QuadPart);
         if (s_ip > 0) ip_flip();
