@@ -39,6 +39,7 @@
 #include <wchar.h>
 #include <math.h>
 #include <intrin.h>
+#include "rbx_log.h"
 
 /* xboxrecomp runtime headers */
 #include <xbox/xboxrecomp.h>
@@ -370,6 +371,7 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
             }
         }
         fflush(stderr);
+        rbx_log_flush(500);
     }
 
     return EXCEPTION_CONTINUE_SEARCH;
@@ -439,6 +441,7 @@ static LONG WINAPI crash_filter(PEXCEPTION_POINTERS ep)
     else
         fprintf(stderr, "[CRASH] could not write a crash dump\n");
     fflush(stderr);
+    rbx_log_flush(2000);    /* the process ends after this: get the report into the file first */
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -493,10 +496,7 @@ static void log_to_file(void)
     GetLocalTime(&t);
     snprintf(path, sizeof path, "logs\\run_%04u%02u%02u_%02u%02u%02u.log",
              t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    if (freopen(path, "w", stderr)) {
-        setvbuf(stderr, NULL, _IONBF, 0);
-        SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr)));
-    }
+    rbx_log_open(path);     /* src/rbx_log.c: written by a thread of its own, never on the game's */
 }
 
 /* One line at the top of every log: what a report needs to say which build ran on what PC. Costs nothing later. */
@@ -820,6 +820,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * silently inert, and the one diagnostic that tells a hang from slowness
      * does nothing while appearing to be set. */
     xbox_WatchdogStart();
+
+    /* [FREEZE] / [PERF] reports (src/rbx_log.c): one thread that looks at two counters once a second. On this thread,
+     * for the same reason as the watchdog: g_esp is thread-local. */
+    rbx_log_watch((volatile uint32_t *)&g_esp);
 
     /* D3D11 Nv2aBackend: GPU-fills decoded batches, readback into guest FB.
      * Must register before the guest's first KickOff. RECOMP_D3D11=0 skips. */

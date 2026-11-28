@@ -113,6 +113,7 @@ file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
 
 set(GAME_SOURCES
     src/main.c
+    src/rbx_log.c
     src/recomp_manual.c
     src/rbx_d3d11.c
     src/rbx_settings.c

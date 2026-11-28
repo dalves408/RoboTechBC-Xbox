@@ -20,6 +20,7 @@ static unsigned long long gb_qf(void) { static LARGE_INTEGER f; if (!f.QuadPart)
 #include <math.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "rbx_log.h"
 #include "nv2a_backend.h"
 #include "rbx_rc_hlsl.h"
 #include "rbx_settings.h"
@@ -651,6 +652,15 @@ static int gb_init(void)
             s_vendor = desc.VendorId; { const char *fm = getenv("RECOMP_GPU_FLUSH"); s_flush_mode = fm ? (unsigned)atoi(fm) : 0u; { const char *ft = getenv("RECOMP_GPU_FLUSH_TEX"); s_flush_tex = ft ? (unsigned)atoi(ft) : 0u; } }
             fprintf(stderr, "[RBX DX11] vendor 0x%04X flush_mode %u flush_tex %u\n", s_vendor, s_flush_mode, s_flush_tex);
             fprintf(stderr, "[RBX DX11] D3D11 back end up on '%ls' (feature level 0x%X)\n", desc.Description, (unsigned)fl);
+            if (ad) {   /* the driver's own version, as in Device Manager, and the card's memory: once, for reports */
+                LARGE_INTEGER umd;
+                if (SUCCEEDED(IDXGIAdapter_CheckInterfaceSupport(ad, &IID_IDXGIDevice, &umd)))
+                    fprintf(stderr, "[BUILD] GPU '%ls' %04X:%04X driver %u.%u.%u.%u, %u MB video memory\n", desc.Description,
+                            (unsigned)desc.VendorId, (unsigned)desc.DeviceId,
+                            (unsigned)(umd.HighPart >> 16), (unsigned)(umd.HighPart & 0xFFFF),
+                            (unsigned)(umd.LowPart >> 16), (unsigned)(umd.LowPart & 0xFFFF),
+                            (unsigned)(desc.DedicatedVideoMemory >> 20));
+            }
         SAFE_REL(ad); SAFE_REL(dd);
     }
     return 1;
@@ -1908,7 +1918,30 @@ extern uint32_t g_dbg_begin, g_dbg_ilf, g_dbg_dpn, g_dbg_dp, g_dbg_trunc, g_dbg_
 static int s_fh = -1; static uint64_t fh_dh, fh_rth; static unsigned fh_nd, fh_nc;
 static volatile LONG s_stage;          /* 0 idle/outside, 1 clear, 2 draw, 3 readback, 4 flip */
 static volatile DWORD s_stage_tick;
-uint32_t rbx_gpu_flips(void) { return s_frame; } /* for the stall dumper in main.c */
+uint32_t rbx_gpu_flips(void) { return s_frame; } /* for the freeze report (rbx_log.c) */
+
+/* Late frames for the log's [PERF] lines (rbx_log.c), always counted: three compares a flip. */
+static volatile unsigned lf_frames, lf_50, lf_100, lf_250, lf_worst, lf_worst_recent;
+static ULONGLONG lf_t0;
+static void late_frame(unsigned long long d, unsigned long long qf)
+{
+    unsigned ms = (unsigned)(d * 1000ULL / qf);
+    if (!lf_t0) lf_t0 = GetTickCount64();
+    lf_frames++;
+    if (ms < 50) return;
+    lf_50++;
+    if (ms > 100) lf_100++;
+    if (ms > 250) lf_250++;
+    if (ms > lf_worst) lf_worst = ms;
+    if (ms > lf_worst_recent) lf_worst_recent = ms;
+}
+void rbx_gpu_late_frames(RbxLateFrames *out)
+{
+    out->frames = lf_frames; out->over50 = lf_50; out->over100 = lf_100; out->over250 = lf_250;
+    out->worst_ms = lf_worst; out->worst_recent_ms = lf_worst_recent;
+    out->ms = lf_t0 ? (unsigned)(GetTickCount64() - lf_t0) : 0;
+}
+void rbx_gpu_late_frames_reset_recent(void) { lf_worst_recent = 0; }
 static volatile LONG s_calls;
 static void gb_mark(LONG st) { s_stage = st; s_stage_tick = GetTickCount(); s_calls++; }
 static void gb_freeze_dump(int pass);
@@ -4112,6 +4145,7 @@ static void gb_flip_impl(void)
             if (d * 1000ULL > qf * 33ULL) st_hitch33++;
             if (d * 1000ULL > qf * 50ULL) st_hitch50++;
             if (d * 1000ULL > qf * 100ULL) st_hitch100++;
+            late_frame(d, qf);
         }
         hitch_log((unsigned long long)q.QuadPart, s_ft_last ? (unsigned long long)q.QuadPart - s_ft_last : 0, qf);
         s_ft_last = (unsigned long long)q.QuadPart;
