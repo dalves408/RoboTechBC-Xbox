@@ -38,6 +38,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <math.h>
+#include <intrin.h>
 
 /* xboxrecomp runtime headers */
 #include <xbox/xboxrecomp.h>
@@ -441,18 +442,35 @@ static LONG WINAPI crash_filter(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-/* Started from a shortcut (Setup's Start menu entry) nothing catches stderr, so
- * the log goes to logs\run_<date>_<time>.log beside the exe, as Play.bat did.
- * A launcher or console that already redirects stderr keeps it. The newest 20
- * logs are kept. RECOMP_LOG_FILE=0 turns this off. */
+/* The run's log: logs\run_<date>_<time>.log beside the exe, the newest 20 kept.
+ *
+ * Every player start writes one: Setup's Start menu shortcut (nothing catches
+ * stderr) and RecompLauncher, which hands the game a pipe or NUL and, when the
+ * game crashes, attaches the newest .log in the manifest's "logs" folder (or
+ * in the game's folder) to the report a player sends. Until now a launcher
+ * start counted as "stderr already redirected", so no run log was written and
+ * the launcher sent xbox_kernel.log from the game's folder instead: the
+ * kernel's startup and exit lines, nothing from play.
+ *
+ * Only a developer's own redirect is kept: a console window, or a file a
+ * script opened (Play.bat, 2> run.log), unless RecompLauncher started us.
+ * RECOMP_LOG_FILE=0 turns the file off, =1 forces it. */
+static int launched_by_recomplauncher(void)
+{
+    return getenv("RECOMPLAUNCHER_VERSION") || getenv("RECOMPLAUNCHER_MODE") || getenv("RECOMPLAUNCHER_DATA");
+}
+
 static void log_to_file(void)
 {
     HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
     const char *e = getenv("RECOMP_LOG_FILE");
     char path[MAX_PATH];
     SYSTEMTIME t;
+    DWORD mode;
     if (e && e[0] == '0') return;
-    if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN) return;
+    if (!(e && e[0] == '1') && !launched_by_recomplauncher() && h && h != INVALID_HANDLE_VALUE &&
+        (GetConsoleMode(h, &mode) || GetFileType(h) == FILE_TYPE_DISK))
+        return;
     CreateDirectoryA("logs", NULL);
     {   /* prune: keep the 19 newest, so 20 with this one */
         WIN32_FIND_DATAA fd;
@@ -479,6 +497,41 @@ static void log_to_file(void)
         setvbuf(stderr, NULL, _IONBF, 0);
         SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr)));
     }
+}
+
+/* One line at the top of every log: what a report needs to say which build ran on what PC. Costs nothing later. */
+static void log_system_line(void)
+{
+    typedef LONG (WINAPI *RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
+    RTL_OSVERSIONINFOW os = { sizeof os };
+    RtlGetVersionFn get = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    MEMORYSTATUSEX mem = { sizeof mem };
+    SYSTEM_INFO si;
+    int regs[4];
+    char cpu[49] = "";
+    const unsigned char *image = (const unsigned char *)GetModuleHandleW(NULL);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(image + ((const IMAGE_DOS_HEADER *)image)->e_lfanew);
+    const char *lv = getenv("RECOMPLAUNCHER_VERSION"), *lm = getenv("RECOMPLAUNCHER_MODE");
+    unsigned i;
+
+    if (!get || get(&os) != 0) os.dwMajorVersion = os.dwMinorVersion = os.dwBuildNumber = 0;
+    GlobalMemoryStatusEx(&mem);
+    GetSystemInfo(&si);
+    __cpuid(regs, 0x80000000);
+    if ((unsigned)regs[0] >= 0x80000004u) {
+        for (i = 0; i < 3; i++) {
+            __cpuid(regs, 0x80000002 + i);
+            memcpy(cpu + 16 * i, regs, 16);
+        }
+        cpu[48] = 0;
+    }
+    fprintf(stderr, "[BUILD] robotech_bc_recomp linked %08lX | Windows %lu.%lu.%lu | %s, %lu logical CPUs | %llu MB RAM"
+                    " | launcher %s%s%s%s\n",
+            (unsigned long)nt->FileHeader.TimeDateStamp, os.dwMajorVersion, os.dwMinorVersion, os.dwBuildNumber,
+            cpu[0] ? cpu + strspn(cpu, " ") : "unknown CPU", (unsigned long)si.dwNumberOfProcessors,
+            (unsigned long long)(mem.ullTotalPhys >> 20),
+            lv ? "RecompLauncher " : (launched_by_recomplauncher() ? "RecompLauncher" : "none"), lv ? lv : "",
+            lm && *lm ? " " : "", lm && *lm ? lm : "");
 }
 
 #ifdef RBX_HAVE_IMPORT
@@ -514,6 +567,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         return 1;
     }
     log_to_file();
+    log_system_line();
+    /* An xbox_kernel.log left by an earlier version would otherwise be the .log RecompLauncher sends. */
+    {
+        const char *k = getenv("RECOMP_KERNEL_LOG_FILE");
+        if (!(k && k[0] == '1'))
+            DeleteFileA("xbox_kernel.log");
+    }
     if (GetFileAttributesA(YOUR_GAME_XBE_PATH) == INVALID_FILE_ATTRIBUTES) {
         fprintf(stderr, "game_files\\default.xbe is missing beside the exe.\n");
         MessageBoxA(NULL, "The game files are missing (game_files\\default.xbe).\n\n"

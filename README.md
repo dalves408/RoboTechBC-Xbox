@@ -61,7 +61,7 @@ All of these can be changed on the **CONTROLS** page of the F1 menu or `Config.e
 
 - **Corrupted or flickering graphics on an older or Intel GPU:** try `RECOMP_GPU_FLUSH=1` (see [Diagnostics](#diagnostics)).
 - **Something looks off with interpolation:** turn **Frame interpolation** off in the F1 menu. This takes effect at once.
-- **A crash** writes a `.dmp` file to `crashes\` in the game folder, and each run writes a log to `logs\`. Please attach both when you report a problem.
+- **A crash** writes a `.dmp` file to `crashes\` in the game folder, and each run writes a log to `logs\`. Please attach both when you report a problem. From RecompLauncher, its crash report sends that run's log for you.
 
 ## Developers
 
