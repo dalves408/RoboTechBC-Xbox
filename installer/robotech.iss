@@ -10,7 +10,7 @@
 ; not copy the game files again.
 ; The look is the F1 overlay's and Config.exe's (the RDF field manual): the pictures are made by build_installer.py.
 #ifndef AppVersion
-#define AppVersion "1.0.0"
+#define AppVersion "1.0.1"
 #endif
 #ifndef BuildDir
 #define BuildDir "..\build\RelWithDebInfo"
