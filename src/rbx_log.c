@@ -4,9 +4,9 @@
  *               threads only copy a line into the pipe: no disk write, no file-system filter (antivirus) and no file
  *               growth ever runs on them. The Windows user name is replaced by %USERPROFILE% / %USERNAME% on the way,
  *               so a log can go on a public issue. Past 64 MB only reports and errors are kept.
- *   flush       a crash (main.c) waits up to 2 s for the pipe to empty before the process dies. At exit, the TLS
- *               callback below moves whatever is left in the pipe into the file itself, after Windows has stopped
- *               the writer thread.
+ *   flush       a crash (main.c) waits up to 2 s for the pipe to empty before the process dies. Closing the window
+ *               (TerminateProcess) calls rbx_log_exit first. Any other exit runs the TLS callback below, which moves
+ *               whatever is left in the pipe into the file itself, after Windows has stopped the writer thread.
  *   [FREEZE]    no new frame for 10 s while the game is in front, not paused by the F1 / Esc menu and not minimised:
  *               each thread's instruction pointer and the return addresses on its stack (with symbols when the .pdb
  *               is beside the exe), the guest call chain of the game's own thread, and the settings in use. Again at
@@ -78,10 +78,10 @@ static size_t scrub(const char *in, size_t n, char *out, size_t cap)
     return o;
 }
 
-/* Called by the writer thread, or by the exit drain once the writer is gone: never both at once. */
-static void take(const char *buf, size_t n)
+/* One or more whole lines (or what is left at the end): scrubbed, capped, into the file. */
+static void emit(const char *buf, size_t n)
 {
-    static char clean[2 * 65536 + 64];
+    static char clean[2 * (8192 + 65536) + 64];
     DWORD w;
     size_t m;
     if (s_file == INVALID_HANDLE_VALUE || !n) return;
@@ -98,6 +98,41 @@ static void take(const char *buf, size_t n)
         s_bytes += w;
 }
 
+/* A line can arrive in several reads (one fprintf per part), and a path cut in two would slip past the scrub: the
+ * bytes after the last line end wait for the next read. rbx_log_flush and the exit drain write what still waits. */
+static CRITICAL_SECTION s_cs;
+static char s_pend[8192], s_join[8192 + 65536];
+static size_t s_pend_n;
+
+static void pend_flush(void)
+{
+    emit(s_pend, s_pend_n);
+    s_pend_n = 0;
+}
+
+static void take(const char *buf, size_t n)
+{
+    size_t last = n, tail;
+    while (last && buf[last - 1] != '\n') last--;
+    if (!last) {                                    /* no line end yet */
+        if (s_pend_n + n <= sizeof s_pend) { memcpy(s_pend + s_pend_n, buf, n); s_pend_n += n; return; }
+        pend_flush();
+        emit(buf, n);
+        return;
+    }
+    if (s_pend_n) {
+        memcpy(s_join, s_pend, s_pend_n);
+        memcpy(s_join + s_pend_n, buf, last);
+        emit(s_join, s_pend_n + last);
+        s_pend_n = 0;
+    } else {
+        emit(buf, last);
+    }
+    tail = n - last;
+    if (tail <= sizeof s_pend) { memcpy(s_pend, buf + last, tail); s_pend_n = tail; }
+    else emit(buf + last, tail);
+}
+
 static DWORD WINAPI writer_thread(LPVOID unused)
 {
     static char buf[65536];
@@ -108,7 +143,9 @@ static DWORD WINAPI writer_thread(LPVOID unused)
         if (!ReadFile(s_rd, buf, sizeof buf, &got, NULL) || !got)
             return 0;
         InterlockedExchange(&s_busy, 1);
+        EnterCriticalSection(&s_cs);
         take(buf, got);
+        LeaveCriticalSection(&s_cs);
         InterlockedIncrement(&s_done);
     }
 }
@@ -127,11 +164,34 @@ void rbx_log_flush(unsigned ms)
         LONG done = s_done;
         if (!pipe_bytes() && !s_busy) {
             Sleep(2);                               /* a chunk read just before the look: let it land */
-            if (!pipe_bytes() && !s_busy && s_done == done) return;
+            if (!pipe_bytes() && !s_busy && s_done == done) {
+                EnterCriticalSection(&s_cs);
+                pend_flush();                       /* a last line with no line end */
+                LeaveCriticalSection(&s_cs);
+                return;
+            }
             continue;
         }
         Sleep(1);
     }
+}
+
+static volatile LONG s_session_logged;
+
+/* Closing the game window ends the process with TerminateProcess (the toolkit's fb_present.c, patched in
+ * patches/rbx_fbwin.cmake to call this first), which skips the exit drain below: the session line and the pipe's
+ * contents go into the file here instead. */
+void rbx_log_exit(const char *why)
+{
+    RbxLateFrames lf;
+    if (s_file == INVALID_HANDLE_VALUE || InterlockedExchange(&s_session_logged, 1)) return;
+    rbx_gpu_late_frames(&lf);
+    if (lf.frames)
+        fprintf(stderr, "[PERF] session: %u frames in %u s, %u over 50 ms, %u over 100 ms, %u over 250 ms, worst %u ms\n",
+                lf.frames, lf.ms / 1000, lf.over50, lf.over100, lf.over250, lf.worst_ms);
+    fprintf(stderr, "[LOG] exit (%s)\n", why ? why : "?");
+    rbx_log_flush(1000);
+    FlushFileBuffers(s_file);
 }
 
 /* Exit: ExitProcess has stopped every other thread, the writer too, and calls this before the process goes. Only
@@ -143,15 +203,17 @@ static void exit_drain(void)
     RbxLateFrames lf;
     DWORD got;
     if (s_file == INVALID_HANDLE_VALUE) return;
+    TryEnterCriticalSection(&s_cs);                 /* the writer is gone; if it held this, nobody will release it */
     while (pipe_bytes() && ReadFile(s_rd, buf, sizeof buf, &got, NULL) && got)
         take(buf, got);
+    pend_flush();
     rbx_gpu_late_frames(&lf);
-    if (lf.frames) {
+    if (lf.frames && !s_session_logged) {
         int n = wsprintfA(line, "[PERF] session: %lu frames in %lu s, %lu over 50 ms, %lu over 100 ms, %lu over 250 ms, "
                                 "worst %lu ms\r\n", (unsigned long)lf.frames, (unsigned long)(lf.ms / 1000),
                           (unsigned long)lf.over50, (unsigned long)lf.over100, (unsigned long)lf.over250,
                           (unsigned long)lf.worst_ms);
-        if (n > 0) take(line, (size_t)n);
+        if (n > 0) emit(line, (size_t)n);
     }
     FlushFileBuffers(s_file);
 }
@@ -180,6 +242,7 @@ int rbx_log_open(const char *path)
     if (s_profile_len < 4) s_profile_len = 0;      /* never blank out something as short as "C:\" */
     if (s_user_len < 2) s_user_len = 0;
 
+    InitializeCriticalSection(&s_cs);
     s_file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, NULL);
     if (s_file == INVALID_HANDLE_VALUE) return 0;

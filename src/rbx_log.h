@@ -14,6 +14,7 @@ void rbx_gpu_late_frames_reset_recent(void);
 
 int  rbx_log_open(const char *path);            /* stderr -> pipe -> writer thread -> path; 0 if no file */
 void rbx_log_flush(unsigned ms);                /* wait until what was printed is in the file */
+void rbx_log_exit(const char *why);             /* the session line and a flush, before the process is ended */
 void rbx_log_watch(volatile uint32_t *guest_esp); /* on the game's thread, before its entry point */
 void rbx_log_file_opened(const wchar_t *path);  /* every file the game opens: [LEVEL] on a new level */
 #endif
