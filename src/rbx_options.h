@@ -35,7 +35,7 @@ static const RbxOption rbx_options[RBX_OPT_COUNT] = {
     {"FPS limit", "rate", 7, 1, {"30 FPS", "60 FPS", "120 FPS", "144 FPS", "240 FPS", "360 FPS", "Uncapped"},
      "Caps how often frames are shown. The game's own clock is unchanged."},
     /* SMAA Ultra on the finished frame (rbx_d3d11.c); it replaced 2x/4x/8x MSAA, saved under "msaa". */
-    {"Anti-aliasing", "smaa", 2, 0, {"Off", "SMAA Ultra"},
+    {"Anti-aliasing", "smaa", 2, 0, {"Off", "SMAA"},
      "Smooths jagged edges across the whole picture, HUD included."},
     {"Anisotropic filtering", "anisotropy", 5, 0, {"Off", "2x", "4x", "8x", "16x"},
      "Keeps ground and walls sharp at steep angles. Cheap on modern GPUs."},
