@@ -52,6 +52,21 @@ void rbx_settings_wait(void)
 }
 
 static void paint_overlay(void);
+static unsigned choice_at_open[ROWS];
+
+int rbx_settings_menu_open(void) { return mode != CLOSED; }
+
+/* [VIDEO]: every video setting in effect, once at start, when the menu closes with something changed, on F11 or
+ * Alt+Enter, and in a freeze report (rbx_log.c). Nothing polls for it. */
+void rbx_settings_log(const char *why)
+{
+    char line[512];
+    int n = snprintf(line, sizeof line, "[VIDEO] %s:", why), row;
+    for (row = 0; row < RBX_OPT_COUNT && n > 0 && n < (int)sizeof line; row++)
+        n += snprintf(line + n, sizeof line - n, " %s=%s", options[row].key,
+                      choice[row] < options[row].count ? options[row].values[choice[row]] : "?");
+    fprintf(stderr, "%s\n", line);
+}
 
 static void store_choice(int row)
 {
@@ -80,6 +95,7 @@ static void fullscreen_changed(int fullscreen)
 {
     choice[FULLSCREEN] = (unsigned)fullscreen;
     store_choice(FULLSCREEN);
+    if (!mode) rbx_settings_log(fullscreen ? "fullscreen on" : "fullscreen off");
     if (mode) paint_overlay();
 }
 
@@ -175,6 +191,7 @@ static void open_overlay(int next)
         if (!overlay) return;
     }
     if (!mode) {
+        memcpy(choice_at_open, choice, sizeof choice);
         InterlockedExchange(&block_input, 1);
         xbox_InputKeysClear();
         InterlockedExchange(&hold_frame, 1);
@@ -192,6 +209,7 @@ static void close_overlay(void)
 {
     ShowWindow(overlay, SW_HIDE);
     mode = CLOSED;
+    if (memcmp(choice_at_open, choice, sizeof choice)) rbx_settings_log("changed");
     release_at = GetTickCount() + 180;
     xbox_InputKeysClear();
     xa2_set_muted(0);
@@ -511,6 +529,7 @@ void rbx_settings_install(void)
         if (!strcmp(wide, "1")) choice[WIDE] = 1;
     }
     apply_choice(-1);
+    rbx_settings_log("start");
     rbx_keymap_load(&keymap, ini[0] ? ini : NULL);
     /* RECOMP_RBX_TOOLKIT_KEYS=1 goes back to the toolkit's fixed key map. */
     const char *toolkit_keys = getenv("RECOMP_RBX_TOOLKIT_KEYS");

@@ -29,6 +29,7 @@ add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 include(patches/rbx_virtual_disk.cmake)
 include(patches/rbx_present.cmake)
 include(patches/rbx_fbwin.cmake)
+include(patches/rbx_kernel_log.cmake)
 
 # Interactive pad input for this title requires bak OHCI. Shared toolkit
 # ohci.c is frequently overwritten by XAPI_TD WIP (empty interrupt EDs /
@@ -112,6 +113,7 @@ file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
 
 set(GAME_SOURCES
     src/main.c
+    src/rbx_log.c
     src/recomp_manual.c
     src/rbx_d3d11.c
     src/rbx_settings.c

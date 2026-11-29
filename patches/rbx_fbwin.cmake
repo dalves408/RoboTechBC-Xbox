@@ -74,6 +74,11 @@ if(WIN32)
         SetWindowPos(h, NULL, saved.left, saved.top, saved.right - saved.left,
                      saved.bottom - saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);]=])
 
+    # 3. Log. Closing the window ends the process with TerminateProcess, which skips every exit handler: the run log's
+    #    last lines and its [PERF] session line go into the file first (src/rbx_log.c).
+    rbx_fbwin_replace([=[recomp_exit_hook_run("window");]=]
+        [=[recomp_exit_hook_run("window"); { extern void rbx_log_exit(const char *); rbx_log_exit("window"); }]=])
+
     file(CONFIGURE OUTPUT "${_rbx_fbwin_output}" CONTENT "${_rbx_fbwin}" @ONLY)
     get_target_property(_rbx_video_sources xbox_video SOURCES)
     list(FILTER _rbx_video_sources EXCLUDE REGEX "(^|/)fb_present[.]c$")

@@ -25,7 +25,7 @@ A native Windows port of the original Xbox **Robotech: Battlecry**, made by stat
 
 ## Install
 
-1. Download `RobotechBC-Recomp-v1.0.1-Windows-x64-Setup.exe` from [Releases](../../releases/latest).
+1. Download `RobotechBC-Recomp-v1.0.2-Windows-x64-Setup.exe` from [Releases](../../releases/latest).
 2. Run it, pick an install folder, and point it at your disc image or folder. Tick **hi-res texture pack** if you want it (a 496 MB download).
 3. Start the game from the Start menu (**Robotech Battlecry Recomp**). Settings are in the same folder.
 
@@ -61,7 +61,7 @@ All of these can be changed on the **CONTROLS** page of the F1 menu or `Config.e
 
 - **Corrupted or flickering graphics on an older or Intel GPU:** try `RECOMP_GPU_FLUSH=1` (see [Diagnostics](#diagnostics)).
 - **Something looks off with interpolation:** turn **Frame interpolation** off in the F1 menu. This takes effect at once.
-- **A crash** writes a `.dmp` file to `crashes\` in the game folder, and each run writes a log to `logs\`. Please attach both when you report a problem.
+- **A crash** writes a `.dmp` file to `crashes\` in the game folder, and each run writes a log to `logs\`. Please attach both when you report a problem. From RecompLauncher, its crash report sends that run's log for you.
 
 ## Developers
 

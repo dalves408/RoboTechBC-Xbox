@@ -56,7 +56,9 @@ HANDLE WINAPI rbx_disk_open(LPCWSTR path, DWORD access, DWORD share,
                            LPSECURITY_ATTRIBUTES security, DWORD disposition,
                            DWORD flags, HANDLE template_file)
 {
+    extern void rbx_log_file_opened(const wchar_t *path);  /* src/rbx_log.c: [LEVEL] */
     int partition = rbx_partition_from_path(path);
+    rbx_log_file_opened(path);
     if (partition < 0)
         return CreateFileW(path, access, share, security, disposition, flags, template_file);
     if (partition >= 6) {
