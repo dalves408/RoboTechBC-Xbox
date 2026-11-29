@@ -25,7 +25,7 @@ A native Windows port of the original Xbox **Robotech: Battlecry**, made by stat
 
 ## Install
 
-1. Download `RobotechBC-Recomp-v1.0.1-Windows-x64-Setup.exe` from [Releases](../../releases/latest).
+1. Download `RobotechBC-Recomp-v1.0.2-Windows-x64-Setup.exe` from [Releases](../../releases/latest).
 2. Run it, pick an install folder, and point it at your disc image or folder. Tick **hi-res texture pack** if you want it (a 496 MB download).
 3. Start the game from the Start menu (**Robotech Battlecry Recomp**). Settings are in the same folder.
 
