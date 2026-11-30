@@ -305,6 +305,8 @@ def release_zip(version):
                 sys.exit(f'{BUILD / name} is missing')
         z.write(INSTALLER / 'README.txt', 'README.txt')
         z.write(ROOT / 'recomplauncher.json', 'recomplauncher.json')
+        if (INSTALLER / 'shader_keys.bin').is_file():   # combiner shaders the game builds at startup (merge_shader_keys.py)
+            z.write(INSTALLER / 'shader_keys.bin', 'shader_keys.bin')
     return out
 
 

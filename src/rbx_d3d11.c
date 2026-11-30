@@ -666,6 +666,7 @@ static int gb_init(void)
     return 1;
 }
 
+static void rc_keys_start(void);
 static int gb_ready(void)
 {
     if (s_failed) return 0;
@@ -674,6 +675,7 @@ static int gb_ready(void)
         s_verbose = getenv("RECOMP_GPU_STATS") != NULL; s_trace = getenv("RECOMP_GPU_TRACE") != NULL; { const char *ta = getenv("RECOMP_GPU_TRACEALL"); s_trace_all = ta != NULL; if (ta && sscanf(ta, "%u-%u", &s_ta_lo, &s_ta_hi) != 2) { s_ta_lo = 0; s_ta_hi = 0xFFFFFFFFu; s_ta_sig = (ta[0] == (char)115); } } { const char *re = getenv("RECOMP_GPU_RBEVERY"); s_rb_every = re ? atoi(re) : 8; if (s_rb_every < 0) s_rb_every = 1; if (getenv("RECOMP_GPU_SKIPRB")) s_rb_every = 0; } /* targets the GPU samples are read back every Nth flip (1 = every flip, 0 = never) */ s_rb_sync = getenv("RECOMP_GPU_SYNC_RB") != NULL; s_cap_drop = getenv("RECOMP_FPS_CAP_DROP") != NULL;
         { const char *c = getenv("RECOMP_GPU_CULL"); if (c && c[0] == '0') s_cull_on = 0; }
         if (!gb_init()) { s_failed = 1; fprintf(stderr, "[RBX DX11] init failed\n"); return 0; }
+        rc_keys_start();
     }
     return 1;
 }
@@ -803,21 +805,50 @@ static int initialize_combiners(void)
     return 1;
 }
 
-static ID3D11PixelShader *combiner_shader(const Nv2aCombiner *c)
+/* ---- combiner shader keys ------------------------------------------------------------------------------------------
+ * As in the Halo 2 and Hunter builds' shader builders: a combiner shader is generated from its key (the combiner state
+ * with the per-draw constants zeroed), so a list of keys can rebuild every shader the game needs before it needs one.
+ *
+ *   shader_keys.bin        beside the exe, shipped with the release: the keys met in play-throughs and players' logs
+ *   shader_keys_local.bin  in the shader cache folder: this PC's keys, added to when the game draws a new one
+ *
+ * At startup a background thread compiles every listed key (the DXBC comes from the shader cache after the first
+ * run) and creates its pixel shader; the render thread then draws each once into a 1x1 target, so the driver's own
+ * compile also happens at boot and not mid-mission (AMD's is the slow one). A key the list lacks is still compiled
+ * when it is first drawn, as before, and goes into the local list. Every start logs this PC's keys the shipped list
+ * lacks as "[SHADER-KEY] RBK1 <base64>" lines, and a key met during play is logged when it is met, so the run log
+ * RecompLauncher attaches to a report carries them: scripts/merge_shader_keys.py adds them to the shipped list.
+ * RECOMP_SHADER_PREBUILD=0 turns the startup build off. */
+#define RC_KEYS_MAGIC "RBXSHKY1"
+#define RC_PRE_MAX 512
+typedef struct { char magic[8]; uint32_t key_size, reserved; } RcKeysHdr;
+typedef struct { Nv2aCombiner key; ID3D11PixelShader *shader; } RcPre;
+static RcPre s_rc_pre[RC_PRE_MAX];
+static volatile LONG s_rc_pre_n;            /* entries the build thread has finished (written before counted) */
+static unsigned s_rc_warm_i;                /* entries the render thread has drawn once */
+static Nv2aCombiner s_rc_known[RC_PRE_MAX]; /* every key listed or met, for the local list and the log */
+static unsigned s_rc_known_n, s_rc_shipped_n;
+static FILE *s_rc_keys_out;
+static CRITICAL_SECTION s_rc_keys_cs;
+static ID3D11RenderTargetView *s_rc_warm_rtv;
+
+static void rc_canon(const Nv2aCombiner *c, Nv2aCombiner *key)
 {
-    Nv2aCombiner key = *c;
+    *key = *c;
+    memset(key->factor0, 0, sizeof key->factor0);
+    memset(key->factor1, 0, sizeof key->factor1);
+    key->final_c0 = key->final_c1 = 0;
+}
+
+/* The HLSL for one key, compiled (through the shader cache) and created. Safe on any thread. */
+static ID3D11PixelShader *rc_build(const Nv2aCombiner *c)
+{
     unsigned i, n;
     size_t used;
     char prefix[2048], *source;
     ID3DBlob *blob = NULL, *err = NULL;
+    ID3D11PixelShader *ps = NULL;
     HRESULT hr;
-
-    memset(key.factor0, 0, sizeof key.factor0);
-    memset(key.factor1, 0, sizeof key.factor1);
-    key.final_c0 = key.final_c1 = 0;
-    for (i = 0; i < 128; i++)
-        if (s_rc_cache[i].shader && !memcmp(&key, &s_rc_cache[i].key, sizeof key))
-            return s_rc_cache[i].shader;
     n = c->control & 255u;
     if (n > 8) n = 8;
     used = (size_t)snprintf(prefix, sizeof prefix,
@@ -841,16 +872,210 @@ static ID3D11PixelShader *combiner_shader(const Nv2aCombiner *c)
         fprintf(stderr, "[RBX DX11] rc ps: %s\n", err ? (char *)ID3D10Blob_GetBufferPointer(err) : "?");
         SAFE_REL(err); return NULL;
     }
+    if (FAILED(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(blob),
+               ID3D10Blob_GetBufferSize(blob), NULL, &ps)))
+        ps = NULL;
+    SAFE_REL(blob);
+    return ps;
+}
+
+static void rc_log_key(const Nv2aCombiner *k)
+{
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const unsigned char *p = (const unsigned char *)k;
+    char out[4 * ((sizeof *k + 2) / 3) + 1];
+    size_t i, o = 0;
+    for (i = 0; i < sizeof *k; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < sizeof *k ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < sizeof *k ? p[i + 2] : 0);
+        out[o++] = b64[v >> 18 & 63]; out[o++] = b64[v >> 12 & 63];
+        out[o++] = i + 1 < sizeof *k ? b64[v >> 6 & 63] : '=';
+        out[o++] = i + 2 < sizeof *k ? b64[v & 63] : '=';
+    }
+    out[o] = 0;
+    fprintf(stderr, "[SHADER-KEY] RBK1 %s\n", out);
+}
+
+static int rc_known(const Nv2aCombiner *k, unsigned n)
+{
+    unsigned i;
+    for (i = 0; i < n; i++) if (!memcmp(&s_rc_known[i], k, sizeof *k)) return 1;
+    return 0;
+}
+
+static int rc_list_ok(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    RcKeysHdr h;
+    int ok;
+    if (!f) return 0;
+    ok = fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, RC_KEYS_MAGIC, 8) && h.key_size == sizeof(Nv2aCombiner);
+    fclose(f);
+    return ok;
+}
+
+/* Keys from one list file into s_rc_known (no duplicates). A file from a build with another key layout is skipped. */
+static unsigned rc_read_keys(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    RcKeysHdr h;
+    Nv2aCombiner k;
+    unsigned added = 0;
+    if (!f) return 0;
+    if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, RC_KEYS_MAGIC, 8) || h.key_size != sizeof k) {
+        fprintf(stderr, "[RBX DX11] shader keys: %s is not a list for this build, skipped\n", path);
+        fclose(f); return 0;
+    }
+    while (s_rc_known_n < RC_PRE_MAX && fread(&k, sizeof k, 1, f) == 1) {
+        Nv2aCombiner c;
+        rc_canon(&k, &c);
+        if (!rc_known(&c, s_rc_known_n)) { s_rc_known[s_rc_known_n++] = c; added++; }
+    }
+    fclose(f);
+    return added;
+}
+
+static DWORD WINAPI rc_prebuild_thread(LPVOID arg)
+{
+    unsigned i, n = (unsigned)(uintptr_t)arg, built = 0;
+    unsigned t0 = qpc_us();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (i = 0; i < n; i++) {
+        ID3D11PixelShader *ps = rc_build(&s_rc_known[i]);
+        if (!ps) continue;
+        s_rc_pre[built].key = s_rc_known[i];
+        s_rc_pre[built].shader = ps;
+        built++;
+        MemoryBarrier();
+        InterlockedExchange(&s_rc_pre_n, (LONG)built);
+    }
+    fprintf(stderr, "[RBX DX11] shader keys: %u of %u combiner shaders built at startup in %u ms\n",
+            built, n, (qpc_us() - t0) / 1000u);
+    return 0;
+}
+
+/* After gb_init: read the lists, log this PC's extra keys, open the local list and start the build. */
+static void rc_keys_start(void)
+{
+    char path[400], exe[MAX_PATH];
+    const char *dir = shader_cache_dir();   /* first call here, on this thread, before the build thread uses it */
+    const char *e = getenv("RECOMP_SHADER_PREBUILD");
+    unsigned local, i;
+    char *slash;
+    InitializeCriticalSection(&s_rc_keys_cs);
+    exe[0] = 0;
+    if (GetModuleFileNameA(NULL, exe, sizeof exe) && (slash = strrchr(exe, '\\')) != NULL) slash[1] = 0;
+    else exe[0] = 0;
+    snprintf(path, sizeof path, "%sshader_keys.bin", exe);
+    s_rc_shipped_n = rc_read_keys(path);
+    local = 0;
+    if (dir) {
+        snprintf(path, sizeof path, "%s\\shader_keys_local.bin", dir);
+        local = rc_read_keys(path);
+        if (local || rc_list_ok(path)) s_rc_keys_out = fopen(path, "ab");   /* this build's list: add to it */
+        else {   /* none yet, or another build's: a new one */
+            RcKeysHdr h;
+            memset(&h, 0, sizeof h);
+            memcpy(h.magic, RC_KEYS_MAGIC, 8); h.key_size = sizeof(Nv2aCombiner);
+            if ((s_rc_keys_out = fopen(path, "wb")) != NULL) { fwrite(&h, sizeof h, 1, s_rc_keys_out); fflush(s_rc_keys_out); }
+        }
+    }
+    for (i = s_rc_shipped_n; i < s_rc_known_n; i++) rc_log_key(&s_rc_known[i]);
+    fprintf(stderr, "[RBX DX11] shader keys: %u combiner keys (%u shipped, %u more from this PC)\n",
+            s_rc_known_n, s_rc_shipped_n, local);
+    if (e && e[0] == '0') { fprintf(stderr, "[RBX DX11] shader keys: startup build off (RECOMP_SHADER_PREBUILD=0)\n"); return; }
+    if (s_rc_known_n) {
+        HANDLE t = CreateThread(NULL, 0, rc_prebuild_thread, (LPVOID)(uintptr_t)s_rc_known_n, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+}
+
+/* A key met in play that no list had: into the local list and the log. */
+static void rc_key_met(const Nv2aCombiner *key)
+{
+    unsigned n = s_rc_known_n;
+    if (rc_known(key, n) || n >= RC_PRE_MAX) return;
+    s_rc_known[n] = *key;
+    s_rc_known_n = n + 1;
+    rc_log_key(key);
+    if (s_rc_keys_out) {
+        EnterCriticalSection(&s_rc_keys_cs);
+        fwrite(key, sizeof *key, 1, s_rc_keys_out);
+        fflush(s_rc_keys_out);
+        LeaveCriticalSection(&s_rc_keys_cs);
+    }
+}
+
+/* Render thread, once per flip: draw each newly built shader once into a 1x1 target (no vertex buffers, so nothing
+ * is rasterised) so the driver compiles it now. Every draw sets all the state it needs; only the bindings are reset. */
+static void rc_warm(void)
+{
+    unsigned n = (unsigned)s_rc_pre_n, done = 0;
+    D3D11_VIEWPORT vp;
+    ID3D11RenderTargetView *rtv;
+    if (s_rc_warm_i >= n) return;
+    MemoryBarrier();
+    if (!initialize_combiners()) { s_rc_warm_i = n; return; }
+    if (!s_rc_warm_rtv) {
+        D3D11_TEXTURE2D_DESC td;
+        ID3D11Texture2D *t = NULL;
+        memset(&td, 0, sizeof td);
+        td.Width = td.Height = 1; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &t))
+            || FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)t, NULL, &s_rc_warm_rtv))) {
+            SAFE_REL(t); s_rc_warm_i = n; return;
+        }
+        SAFE_REL(t);
+    }
+    rtv = s_rc_warm_rtv;
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &rtv, NULL);
+    ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, NULL, 0);
+    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    vp.TopLeftX = vp.TopLeftY = 0; vp.Width = vp.Height = 1; vp.MinDepth = 0; vp.MaxDepth = 1;
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_IASetInputLayout(s_ctx, s_rc_il);
+    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    {   /* no vertex buffers: every input reads 0, so the triangle has no area and draws nothing */
+        ID3D11Buffer *none[2] = { NULL, NULL };
+        UINT zero[2] = { 0, 0 };
+        ID3D11DeviceContext_IASetVertexBuffers(s_ctx, 0, 2, none, zero, zero);
+    }
+    ID3D11DeviceContext_VSSetShader(s_ctx, s_rc_vs, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 1, 1, &s_rc_cb);
+    for (; s_rc_warm_i < n && done < 32; s_rc_warm_i++, done++) {
+        ID3D11DeviceContext_PSSetShader(s_ctx, s_rc_pre[s_rc_warm_i].shader, NULL, 0);
+        ID3D11DeviceContext_Draw(s_ctx, 3, 0);
+    }
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 0, NULL, NULL);
+}
+
+static ID3D11PixelShader *combiner_shader(const Nv2aCombiner *c)
+{
+    Nv2aCombiner key;
+    unsigned i, n;
+    ID3D11PixelShader *ps;
+    rc_canon(c, &key);
+    for (i = 0; i < 128; i++)
+        if (s_rc_cache[i].shader && !memcmp(&key, &s_rc_cache[i].key, sizeof key))
+            return s_rc_cache[i].shader;
+    /* built at startup? */
+    n = (unsigned)s_rc_pre_n;
+    MemoryBarrier();
+    ps = NULL;
+    for (i = 0; i < n; i++)
+        if (!memcmp(&key, &s_rc_pre[i].key, sizeof key)) { ps = s_rc_pre[i].shader; ID3D11PixelShader_AddRef(ps); break; }
+    if (!ps) {
+        if (!(ps = rc_build(&key))) return NULL;
+        n = key.control & 255u;
+        fprintf(stderr, "[RBX DX11] compiled combiner variant %u (%u stages)\n", s_rc_next + 1, n > 8 ? 8 : n);
+        rc_key_met(&key);
+    }
     i = s_rc_next++ % 128;
     SAFE_REL(s_rc_cache[i].shader);
-    if (FAILED(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(blob),
-               ID3D10Blob_GetBufferSize(blob), NULL, &s_rc_cache[i].shader))) {
-        SAFE_REL(blob); return NULL;
-    }
-    SAFE_REL(blob);
+    s_rc_cache[i].shader = ps;
     s_rc_cache[i].key = key;
-    fprintf(stderr, "[RBX DX11] compiled combiner variant %u (%u stages)\n", s_rc_next, n);
-    return s_rc_cache[i].shader;
+    return ps;
 }
 
 /* ---- render targets ---------------------------------------------------- */
@@ -4133,6 +4358,7 @@ static void gb_flip_impl(void)
         if (n++ < 5) fprintf(stderr, "[RBX DX11] flip before the back end is ready (inited=%d failed=%d): no stats, no publish\n", s_inited, s_failed);
         return;
     }
+    rc_warm();   /* combiner shaders built at startup: the driver's compile, here rather than mid-mission */
     s_split_va = 0;
     s_frame++; s_tick++; st_flips++;
     {
@@ -4387,21 +4613,38 @@ static void pace_sleep_until(HANDLE timer, unsigned long long until, unsigned lo
 }
 
 /* VSync pacing on the vblank: returns 1 if it paced this flip, 0 to fall back to the timer. */
+/* Refreshes per frame with VSync on: the FPS limit rounded to a whole fraction of the refresh, at least 1 (60 on
+ * 60 Hz: 1; 60 on 85 Hz: 1, 85 FPS; 60 on 144 Hz: 2, 72 FPS). The timer fallback uses the same rounding. */
+static unsigned vsync_refreshes_per_frame(unsigned long long period, unsigned cap, unsigned long long qf)
+{
+    unsigned n = cap && period ? (unsigned)((2 * qf + period * cap) / (2 * period * cap)) : 1;
+    return n < 1 ? 1 : n;
+}
+
+/* When the vblank wait fails or stops waiting (a display that is off, FreeSync / some VRR drivers, often only for a
+ * while, such as across a level load), pacing goes to the timer for a few seconds and then tries the vblank again:
+ * 5 s, doubling up to 60 s while it keeps failing, back to 5 s after a minute of good waits. It used to stay on the
+ * timer for the rest of the run. RECOMP_RBX_VSYNC_NOWAIT=1 makes every wait return at once, to test this path. */
 static int pace_vblank(HANDLE timer, unsigned long long period, unsigned cap, unsigned long long qf)
 {
-    static unsigned long long last_vbl;
-    static unsigned last_n, short_waits;
-    static int broken;
+    static unsigned long long last_vbl, retry_at, good_since;
+    static unsigned last_n, short_waits, backoff_s, fallbacks;
+    static int nowait = -1;
     unsigned long long now, target;
     unsigned n;
     LARGE_INTEGER q;
     IDXGIOutput *out;
-    if (broken) return 0;
+    HRESULT hr;
+    if (nowait < 0) { const char *e = getenv("RECOMP_RBX_VSYNC_NOWAIT"); nowait = e && e[0] == '1'; }
+    QueryPerformanceCounter(&q); now = (unsigned long long)q.QuadPart;
+    if (retry_at) {
+        if (now < retry_at) return 0;
+        retry_at = 0; short_waits = 0; last_vbl = 0; good_since = now;
+        fprintf(stderr, "[RBX DX11] VSync: trying the monitor's vblank again\n");
+    }
     out = vblank_output(s_pace_mon);
     if (!out) return 0;
-    /* Refreshes per frame: the limit rounded to a whole fraction of the refresh, at least 1. */
-    n = cap ? (unsigned)((2 * qf + period * cap) / (2 * period * cap)) : 1;
-    if (n < 1) n = 1;
+    n = vsync_refreshes_per_frame(period, cap, qf);
     if (n != last_n) {
         fprintf(stderr, "[RBX DX11] VSync: every %u%s vblank, %.2f FPS\n", n, n == 1 ? "st" : n == 2 ? "nd" : n == 3 ? "rd" : "th",
                 (double)qf / (double)(period * n));
@@ -4419,18 +4662,26 @@ static int pace_vblank(HANDLE timer, unsigned long long period, unsigned cap, un
             pace_sleep_until(timer, target - period / 2, qf);
         }
     }
-    if (FAILED(IDXGIOutput_WaitForVBlank(out))) {
-        fprintf(stderr, "[RBX DX11] VSync: WaitForVBlank failed, timer pacing\n");
-        broken = 1; return 0;
-    }
+    QueryPerformanceCounter(&q); now = (unsigned long long)q.QuadPart;
+    hr = nowait ? S_OK : IDXGIOutput_WaitForVBlank(out);
     QueryPerformanceCounter(&q);
-    /* A wait that returns at once again and again (a display that is off, some VRR drivers) is no clock. */
-    if ((unsigned long long)q.QuadPart - now < period / 8) {
-        if (++short_waits >= 30) {
-            fprintf(stderr, "[RBX DX11] VSync: WaitForVBlank does not wait, timer pacing\n");
-            broken = 1; return 0;
+    {
+        /* A wait that fails, or returns at once again and again, is no clock: the timer paces for a while. */
+        const char *why = FAILED(hr) ? "WaitForVBlank failed"
+                        : ((unsigned long long)q.QuadPart - now < period / 8 && ++short_waits >= 30) ? "WaitForVBlank does not wait"
+                        : NULL;
+        if (!FAILED(hr) && (unsigned long long)q.QuadPart - now >= period / 8) short_waits = 0;
+        if (why) {
+            if (!backoff_s) backoff_s = 5;
+            else if (good_since && (unsigned long long)q.QuadPart - good_since > 60 * qf) backoff_s = 5;
+            else if (backoff_s < 60) backoff_s = backoff_s * 2 > 60 ? 60 : backoff_s * 2;
+            retry_at = (unsigned long long)q.QuadPart + (unsigned long long)backoff_s * qf;
+            short_waits = 0; last_vbl = 0; good_since = 0;
+            if (++fallbacks <= 20 || (fallbacks & 63) == 0)
+                fprintf(stderr, "[RBX DX11] VSync: %s, timer pacing for %u s (fallback %u)\n", why, backoff_s, fallbacks);
+            return 0;
         }
-    } else short_waits = 0;
+    }
     last_vbl = (unsigned long long)q.QuadPart;
     return 1;
 }
@@ -4462,9 +4713,11 @@ static void pace_flip(void)
     }
     st_pace_calls++;
     if (s_cap_drop) return;
-    /* The slower of the FPS limit and, with VSync on, the monitor's refresh. */
+    /* Without VSync: the FPS limit. With VSync: whole refreshes per frame, the same rounding as the vblank pacing
+     * (a 60 limit on an 85 Hz screen is 85 FPS, every refresh), so the timer fallback does not judder by holding
+     * frames for one refresh and then two. */
     interval = cap ? qf / cap : 0;
-    if (vsync_interval > interval) interval = vsync_interval;
+    if (vsync_interval) interval = vsync_interval * vsync_refreshes_per_frame(vsync_interval, cap, qf);
     if (!interval) { next = 0; return; }
     if (interval != last_interval) { next = 0; last_interval = interval; }
     if (!timer_init) {

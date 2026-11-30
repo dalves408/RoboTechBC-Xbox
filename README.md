@@ -167,6 +167,7 @@ python scripts\diag\perf_compare.py analysis\diag\base analysis\diag\xf4
 | `RECOMP_STUB_LOG=1` | Logs when an unresolved lifter stub is reached. |
 | `RECOMP_PROF=lo-hi` | Samples the busiest thread between those seconds and prints hot source lines. |
 | `RECOMP_SHADER_CACHE=<dir>` | Where compiled shaders are kept between runs (default `shader_cache\` beside the game; `0` turns the cache off). A first run fills it; later runs load instead of compiling, which removes ~30 ms hitches per new combiner variant. `shader_cache_hits` in `--gpu-stats` runs counts loads. |
+| `RECOMP_SHADER_PREBUILD=0` | Turns off the startup build of combiner shaders. By default the game builds every key in the shipped `shader_keys.bin` and this PC's `shader_cache\shader_keys_local.bin` at startup and draws each once, so neither the compile nor the driver's own first-use compile lands mid-mission. Keys met in play go into the local list and the run log (`[SHADER-KEY] RBK1` lines); `python -I scripts/merge_shader_keys.py <run logs or shader_keys_local.bin>` adds them to `installer/shader_keys.bin` for the next release. |
 | `RECOMP_FENCE_EVENT=0` | A/B only: BlockOnFence's recheck spins again instead of sleeping until the pushbuffer walk writes the fence. |
 | `RECOMP_GPU_CLEARFULL=1` | A/B only: colour clears wipe the whole target again, ignoring the clear rectangle and channel mask. |
 | `RECOMP_GPU_RTSEED=0` | A/B only: new render targets start black again instead of copying the image already at that address. |
@@ -190,6 +191,7 @@ python scripts\diag\perf_compare.py analysis\diag\base analysis\diag\xf4
 | `RECOMP_VSH_FASTCHECK=N` | Also run the interpreter on every Nth fast-path vertex and compare; a mismatch is logged and turns that program's fast path off. |
 | `RECOMP_FPS_CAP_DROP=1` | A/B only: the F1 FPS limit drops frames on their way to the window instead of holding the game to the cap. |
 | `RECOMP_RBX_VSYNC_PACE=0` / `timer` | A/B only. With VSync on, the game's frames are released on the monitor's vblank (every Nth one when the FPS limit is lower than the refresh). `timer` paces them with a timer at the refresh rate instead; `0` leaves the game unpaced and only the window's present waits. |
+| `RECOMP_RBX_VSYNC_NOWAIT=1` | Test only. Makes every vblank wait return at once, as some FreeSync / VRR setups do, to exercise the fallback: the timer paces at a whole fraction of the refresh for 5 s (doubling to 60 s while it keeps failing), then the vblank is tried again. |
 | `RECOMP_RBX_HITCH_LOG=<ms>` | Logs a `[HITCH]` line for every frame that took longer than `<ms>`, with what the renderer, the GPU hand-off, the guest's fence waits and the FPS pacing did during it. |
 | `RECOMP_PB_REPORT_FULL=1` | Writes the full 10-second pushbuffer report ([TEXUSE], method histogram) again. It stalls the game for about half a second each time, so it is for debugging only. |
 | `RECOMP_MINIDUMP=0` / `full` | A crash writes `crashes\RoboTechBC_<date>_<time>.dmp` beside the exe (open with the matching .pdb). `0` turns it off; `full` includes all memory. |
