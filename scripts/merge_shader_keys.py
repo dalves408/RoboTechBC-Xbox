@@ -1,6 +1,9 @@
 """Grows the combiner shader key list shipped with the game (installer/shader_keys.bin) from players' logs and key files.
 
-    python -I scripts/merge_shader_keys.py <run log or shader_keys_local.bin> [...] [--base installer/shader_keys.bin] [--out <file>]
+    python -I scripts/merge_shader_keys.py <run log, shader_keys_local.bin, folder or .zip> [...] [--base installer/shader_keys.bin] [--out <file>]
+
+A folder is searched for .log, .txt and .bin files (a folder of downloaded RecompLauncher reports or issue
+attachments); a .zip is read the same way without unpacking it.
 
 The game keeps every combiner shader it meets as a key in shader_cache\\shader_keys_local.bin, builds the shipped list
 and its own at startup (src/rbx_d3d11.c, rc_keys_start), and writes into its run log every key this PC has that the
@@ -15,19 +18,24 @@ No paths, names or hardware details. Same idea as the Halo 2 and Hunter builds' 
 """
 import argparse
 import base64
+import io
+import re
 import struct
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MAGIC = b'RBXSHKY1'
 HEADER = struct.Struct('<8sII')  # magic, sizeof(Nv2aCombiner), reserved
 LINE_TAG = '[SHADER-KEY] RBK1 '
+# Written after the key lines at each start (src/rbx_d3d11.c, rc_keys_start).
+SUMMARY = re.compile(r'\[SHADER-KEYS\] (\d+) shaders? built here .*\((\d+) in this log; key (\d+) bytes\)')
 
 
-def read_list(path):
+def read_list(path, data=None):
     """(key size, [key bytes]) from a key file."""
-    data = path.read_bytes()
+    data = path.read_bytes() if data is None else data
     if len(data) < HEADER.size or data[:8] != MAGIC:
         sys.exit(f'{path}: not a shader key list')
     _, size, _ = HEADER.unpack_from(data)
@@ -39,11 +47,16 @@ def read_list(path):
     return size, [body[i:i + size] for i in range(0, len(body) - len(body) % size, size)]
 
 
-def read_log(path):
+def read_log(path, data=None):
     """The keys in a log's [SHADER-KEY] lines."""
     keys = []
-    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+    text = path.read_bytes() if data is None else data
+    with io.StringIO(text.decode('utf-8', errors='replace')) as f:
         for line in f:
+            m = SUMMARY.search(line)
+            if m and int(m.group(1)) > int(m.group(2)):
+                print(f'{path}: the log holds {m.group(2)} of the {m.group(1)} keys that PC has; '
+                      'ask for its shader_cache/shader_keys_local.bin for the rest')
             at = line.find(LINE_TAG)
             if at < 0:
                 continue
@@ -65,6 +78,26 @@ def main():
     ap.add_argument('--out', type=Path, help='where to write (default: the base list)')
     args = ap.parse_args()
 
+    def sources():
+        """(name, suffix, bytes) for each input file, folders and zips opened."""
+        for path in args.inputs:
+            if path.is_dir():
+                for f in sorted(path.rglob('*')):
+                    if f.is_file() and f.suffix.lower() in ('.log', '.txt', '.bin', '.zip'):
+                        yield from expand(f)
+            else:
+                yield from expand(path)
+
+    def expand(path):
+        if path.suffix.lower() != '.zip':
+            yield path, path.suffix.lower(), path.read_bytes()
+            return
+        with zipfile.ZipFile(path) as z:
+            for name in z.namelist():
+                suffix = Path(name).suffix.lower()
+                if suffix in ('.log', '.txt', '.bin'):
+                    yield Path(f'{path}!{name}'), suffix, z.read(name)
+
     size, base = read_list(args.base) if args.base.is_file() else (None, [])
     merged, seen = [], set()
     for key in base:
@@ -74,11 +107,15 @@ def main():
     print(f'{args.base}: {len(base)} keys' if base else f'{args.base}: none yet')
 
     added = 0
-    for path in args.inputs:
-        if path.suffix.lower() == '.bin':
-            list_size, keys = read_list(path)
+    for path, suffix, data in sources():
+        if suffix == '.bin':
+            if data[:8] != MAGIC:
+                continue   # some other .bin in a report folder
+            list_size, keys = read_list(path, data)
         else:
-            keys = read_log(path)
+            keys = read_log(path, data)
+            if not keys:
+                continue
             list_size = len(keys[0]) if keys else size
         if size is None:
             size = list_size

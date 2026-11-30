@@ -820,7 +820,7 @@ static int initialize_combiners(void)
  * RecompLauncher attaches to a report carries them: scripts/merge_shader_keys.py adds them to the shipped list.
  * RECOMP_SHADER_PREBUILD=0 turns the startup build off. */
 #define RC_KEYS_MAGIC "RBXSHKY1"
-#define RC_PRE_MAX 512
+#define RC_PRE_MAX 2048   /* keys kept (listed + met); a full play-through meets a few hundred */
 typedef struct { char magic[8]; uint32_t key_size, reserved; } RcKeysHdr;
 typedef struct { Nv2aCombiner key; ID3D11PixelShader *shader; } RcPre;
 static RcPre s_rc_pre[RC_PRE_MAX];
@@ -979,7 +979,12 @@ static void rc_keys_start(void)
             if ((s_rc_keys_out = fopen(path, "wb")) != NULL) { fwrite(&h, sizeof h, 1, s_rc_keys_out); fflush(s_rc_keys_out); }
         }
     }
+    /* This PC's whole collection the shipped list lacks, not just this session's, so whichever log a player sends
+     * carries all of it, then a summary line (as in the Halo 2 build) that merge_shader_keys.py checks. */
     for (i = s_rc_shipped_n; i < s_rc_known_n; i++) rc_log_key(&s_rc_known[i]);
+    fprintf(stderr, "[SHADER-KEYS] %u shader%s built here that shader_keys.bin does not have (%u in this log; key %u bytes)\n",
+            s_rc_known_n - s_rc_shipped_n, s_rc_known_n - s_rc_shipped_n == 1 ? "" : "s", s_rc_known_n - s_rc_shipped_n,
+            (unsigned)sizeof(Nv2aCombiner));
     fprintf(stderr, "[RBX DX11] shader keys: %u combiner keys (%u shipped, %u more from this PC)\n",
             s_rc_known_n, s_rc_shipped_n, local);
     if (e && e[0] == '0') { fprintf(stderr, "[RBX DX11] shader keys: startup build off (RECOMP_SHADER_PREBUILD=0)\n"); return; }
