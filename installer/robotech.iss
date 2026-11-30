@@ -77,6 +77,9 @@ Source: "{#BuildDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; RecompLauncher reads it from the game folder (Bring Your Recomps): how to set up and start the game
 Source: "..\recomplauncher.json"; DestDir: "{app}"; Flags: ignoreversion
+; combiner shader keys: the game builds these shaders at startup, so no mission stalls compiling them
+; (scripts/merge_shader_keys.py grows the list from play-throughs and players' run logs)
+Source: "shader_keys.bin"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; the import tool only runs during setup (the disc page's check, then the copy); it is not installed
 Source: "{#BuildDir}\rbx_import.exe"; Flags: dontcopy
 #ifdef HasTextures
