@@ -2592,7 +2592,7 @@ static int gvs_flat_full(const Nv2aSurface *s, const Nv2aBatch *b, const RbxGvs 
 #define IP_HT   8192                 /* power of two */
 #define IP_LIVE_TICKS 8              /* a draw that changed within a tick is left alone for this many ticks */
 #define IP_LIVE_TICKS_3D 240         /* ...a 3D one (it changed on a flip too few 3D draws changed to be a tick) */
-typedef struct { uint64_t key, ch; int next, prev_i, a_i; uint8_t tick_src, live, pending, changed; uint32_t voff, vn, used; RbxGvsConst k; } IpDraw;
+typedef struct { uint64_t key, ch, loose; int next, prev_i, a_i; uint8_t tick_src, live, pending, changed; uint32_t voff, vn, used; RbxGvsConst k; } IpDraw;
 typedef struct {
     IpDraw d[IP_MAXD]; unsigned n, matched;
     unsigned nt, nt_changed;              /* 3D draws this flip, and how many changed from the last flip */
@@ -2615,6 +2615,40 @@ static uint32_t s_ip_flipno = 1;   /* marks A's draws already matched this flip 
 static float s_ip_D[3][16];
 static int s_ip_D_ok[3];
 static IpDraw s_ip_synth;
+/* The key of the current draw without its vertex data (0: none), set by ip_gvs before ip_record. A mesh whose vertices
+ * the game rewrites every tick (the player's mech while it transforms, CPU-animated parts) gets a new full key each
+ * tick, so it never pairs by key; it can still pair by this one. */
+static uint64_t s_ip_loose;
+/* Where on screen this flip and the last drew things that move with the camera (the player's mech: a pair close to its
+ * current matrix and far from where the camera's motion would put a static object). A new draw near one of them is
+ * part of the same thing, not scenery, so it is drawn where the game put it instead of moved with the camera. */
+#define IP_FOL_MAX 32
+static float s_ip_fol[2][IP_FOL_MAX][3];
+static unsigned s_ip_fol_n[2], s_ip_fol_flip;
+static void ip_origin(const RbxGvsConst *k, float o[3])
+{
+    float w = k->cu[3][3];
+    o[2] = w;
+    if (w > 1e-4f) { o[0] = k->cu[0][3] / w; o[1] = k->cu[1][3] / w; } else o[0] = o[1] = 1e9f;
+}
+static void ip_fol_add(const RbxGvsConst *k)
+{
+    unsigned c = s_ip_fol_flip & 1;
+    if (s_ip_fol_n[c] < IP_FOL_MAX) ip_origin(k, s_ip_fol[c][s_ip_fol_n[c]++]);
+}
+static int ip_fol_near(const RbxGvsConst *k)
+{
+    float o[3];
+    unsigned c, i;
+    ip_origin(k, o);
+    if (o[2] <= 1e-4f) return 0;
+    for (c = 0; c < 2; c++)
+        for (i = 0; i < s_ip_fol_n[c]; i++) {
+            const float *f = s_ip_fol[c][i];
+            if (fabsf(f[0] - o[0]) < 0.35f && fabsf(f[1] - o[1]) < 0.35f && o[2] < f[2] * 1.5f && f[2] < o[2] * 1.5f) return 1;
+        }
+    return 0;
+}
 static int s_ip_prechecked;   /* ip_record already checked the pair against the camera prediction */
 static int ip_jump(const float *a, const float *b, unsigned n, float rel, float abs_floor);
 static void m4_mul(const float *a, const float *b, float *o)
@@ -2682,7 +2716,7 @@ static void ip_estimate_camera(void)
         s_ip_D_ok[kind] = 1;
     }
 }
-static unsigned st_ip_cam, st_ip_false, st_ip_ticks, st_ip_blend, st_ip_nomatch, st_ip_jump, st_ip_cut, st_ip_gvs, st_ip_scr, st_ip_live;
+static unsigned st_ip_loose, st_ip_follow, st_ip_cam, st_ip_false, st_ip_ticks, st_ip_blend, st_ip_nomatch, st_ip_jump, st_ip_cut, st_ip_gvs, st_ip_scr, st_ip_live;
 /* RECOMP_RBX_INTERP_TRACE=lo-hi (seconds since the first flip): one [IPTR] line per flip with what it drew and where,
  * whether it was published, and the interpolation state. Works with interpolation off too. */
 static unsigned s_tr_gvs, s_tr_cpu, s_tr_blend, s_tr_tick, s_tr_ffp; static uint32_t s_tr_gvs_va, s_tr_cpu_va;
@@ -2856,7 +2890,7 @@ static const IpDraw *ip_record(uint64_t key, uint64_t ch, const RbxGvsConst *k, 
     }
     if (j < IP_MAXD) {
         IpDraw *d = &C->d[j];
-        d->key = key; d->ch = ch; d->next = -1; d->vn = 0; d->voff = 0; d->used = 0; d->a_i = -1;
+        d->key = key; d->ch = ch; d->loose = tick_src == 1 ? s_ip_loose : 0; d->next = -1; d->vn = 0; d->voff = 0; d->used = 0; d->a_i = -1;
         d->prev_i = pi; d->tick_src = (uint8_t)tick_src; d->live = (uint8_t)live; d->pending = (uint8_t)pending; d->changed = (uint8_t)changed;
         if (k) d->k = *k;
         if (pos && vn && C->vused + vn <= IP_MAXV) {
@@ -2895,9 +2929,31 @@ static const IpDraw *ip_record(uint64_t key, uint64_t ch, const RbxGvsConst *k, 
             }
             ai = best;
         }
+        if (ai < 0 && k && tick_src == 1 && s_ip_loose) {
+            /* No pair by key: the same mesh with rewritten vertices (see s_ip_loose), closest to where it is now. */
+            unsigned i, n = s_ipA->n < IP_MAXD ? s_ipA->n : IP_MAXD;
+            float bd = 0;
+            for (i = 0; i < n; i++) {
+                const IpDraw *a = &s_ipA->d[i];
+                float dcur = 0;
+                unsigned q;
+                if (a->loose != s_ip_loose || a->used == s_ip_flipno || a->tick_src != 1) continue;
+                for (q = 0; q < 16; q++) dcur += fabsf((&a->k.cu[0][0])[q] - (&k->cu[0][0])[q]);
+                if (ai < 0 || dcur < bd) { ai = (int)i; bd = dcur; }
+            }
+            if (ai >= 0) st_ip_loose++;
+        }
         if (ai >= 0) { m = &s_ipA->d[ai]; s_ipA->d[ai].used = s_ip_flipno; }
         s_ip_prechecked = target == pred;
-        if (target == pred && (!m || (ip_jump(&m->k.cu[0][0], pred, 16, 0.5f, 1e-3f) && ip_jump(&m->k.cu[0][0], &k->cu[0][0], 16, 0.5f, 1e-3f)))) {
+        if (m && target == pred && tick_src == 1 && ip_jump(&m->k.cu[0][0], pred, 16, 0.5f, 1e-3f) &&
+            !ip_jump(&m->k.cu[0][0], &k->cu[0][0], 16, 0.5f, 1e-3f))
+            ip_fol_add(k);   /* moves with the camera */
+        if (!m && target == pred && tick_src == 1 && ip_fol_near(k)) {
+            /* New, next to something that moves with the camera (a part the mech shows only in its new form): drawn
+             * where the game put it. Moving it with the camera put it a tick's camera motion off the rest of the mech:
+             * the flicker while transforming. */
+            st_ip_follow++;
+        } else if (target == pred && (!m || (ip_jump(&m->k.cu[0][0], pred, 16, 0.5f, 1e-3f) && ip_jump(&m->k.cu[0][0], &k->cu[0][0], 16, 0.5f, 1e-3f)))) {
             /* No counterpart, or one far from where the camera's motion puts this object: assume it is static and
              * moved only with the camera, so it stays in step with the buildings around it. Checked against the
              * prediction as well as the current matrix, so a fast turn (a big change for everything) is not a jump, and
@@ -2937,6 +2993,7 @@ static void ip_flip(void)
     }
     t = s_ipB; s_ipB = s_ipC; s_ipC = t;
     ip_list_reset(s_ipC);
+    s_ip_fol_flip++; s_ip_fol_n[s_ip_fol_flip & 1] = 0;
     s_ip_new = 0; s_ip_began = 0;
     if (!++s_ip_flipno) s_ip_flipno = 1;
     {   /* with RECOMP_GPU_STATS or RECOMP_RBX_SIMRATE: one line every 2 s */
@@ -2946,10 +3003,10 @@ static void ip_flip(void)
         if (now - last >= 2000) {
             static unsigned quiet;
             if (s_verbose || sr_on() || !(quiet++ % 5))   /* otherwise every 10 s, so players' logs carry it */
-                fprintf(stderr, "[RBX INTERP] ticks=%u false_ticks=%u tick_ms=%.1f draws_3d=%u draws_2d=%u blended=%u live=%u no_match=%u jumps=%u cuts=%u camera_fill=%u\n", st_ip_ticks,
+                fprintf(stderr, "[RBX INTERP] ticks=%u false_ticks=%u tick_ms=%.1f draws_3d=%u draws_2d=%u blended=%u live=%u no_match=%u jumps=%u cuts=%u camera_fill=%u loose_pairs=%u mech_parts=%u\n", st_ip_ticks,
                         st_ip_false, s_ip_T ? (double)s_ip_T * 1000.0 / (double)gb_qf() : 0.0, st_ip_gvs, st_ip_scr, st_ip_blend, st_ip_live,
-                        st_ip_nomatch, st_ip_jump, st_ip_cut, st_ip_cam);
-            st_ip_cam = st_ip_false = st_ip_ticks = st_ip_blend = st_ip_nomatch = st_ip_jump = st_ip_cut = st_ip_gvs = st_ip_scr = st_ip_live = 0;
+                        st_ip_nomatch, st_ip_jump, st_ip_cut, st_ip_cam, st_ip_loose, st_ip_follow);
+            st_ip_loose = st_ip_follow = st_ip_cam = st_ip_false = st_ip_ticks = st_ip_blend = st_ip_nomatch = st_ip_jump = st_ip_cut = st_ip_gvs = st_ip_scr = st_ip_live = 0;
             last = now;
         }
     }
@@ -3028,6 +3085,7 @@ static void ip_gvs(int prog, const Nv2aBatch *b, const RbxGvs *g, uint32_t nidx,
     if (!screen && !ip_persp(&g->k.cu[0][0])) return;
     key = ip_hash(key, &prog, sizeof prog); key = ip_hash(key, &nv, sizeof nv); key = ip_hash(key, &nidx, sizeof nidx);
     key = ip_hash(key, &tex, sizeof tex);
+    s_ip_loose = screen ? 0 : key | 1;
     if (nv) {   /* model-space data identifies the object; screen-space positions move, so skip input 0 there */
         uint32_t skip = screen ? 16u : 0u;
         key = ip_hash(key, (const uint8_t *)g->in + skip, stride - skip);
